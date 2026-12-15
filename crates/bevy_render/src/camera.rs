@@ -31,7 +31,7 @@ use bevy_camera::{
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
-    change_detection::DetectChanges,
+    change_detection::{DetectChanges, Ref},
     component::Component,
     entity::{ContainsEntity, Entity, EntityHashMap, EntityHashSet},
     error::BevyError,
@@ -371,7 +371,7 @@ pub fn camera_system(
     windows: Query<(Entity, &Window)>,
     images: Res<Assets<Image>>,
     manual_texture_views: Res<ManualTextureViews>,
-    mut cameras: Query<(&mut Camera, &RenderTarget, &mut Projection)>,
+    mut cameras: Query<(&mut Camera, Ref<RenderTarget>, &mut Projection)>,
 ) -> Result<(), BevyError> {
     let primary_window = primary_window.iter().next();
 
@@ -401,6 +401,7 @@ pub fn camera_system(
         if let Some(normalized_target) = render_target.normalize(primary_window)
             && (normalized_target.is_changed(&changed_window_ids, &changed_image_handles)
                 || camera.is_added()
+                || render_target.is_changed()
                 || camera_projection.is_changed()
                 || camera.computed.old_viewport_size != viewport_size
                 || camera.computed.old_sub_camera_view != camera.sub_camera_view)
@@ -1328,7 +1329,7 @@ mod tests {
     use super::*;
     use bevy_app::Main;
     use bevy_camera::{CameraProjection, OrthographicProjection, PerspectiveProjection};
-    use bevy_ecs::{system::RunSystemOnce, world::World};
+    use bevy_ecs::{message::Messages, system::RunSystemOnce, world::World};
     use bevy_math::{Rect, Vec4};
     use bevy_window::WindowRef;
 
@@ -1643,5 +1644,47 @@ mod tests {
                 "depth {z}: orthographic {actual}, perspective {expected}"
             );
         }
+    }
+
+    fn camera_test_world() -> World {
+        let mut world = World::new();
+        world.init_resource::<Messages<WindowResized>>();
+        world.init_resource::<Messages<WindowCreated>>();
+        world.init_resource::<Messages<WindowScaleFactorChanged>>();
+        world.init_resource::<Messages<AssetEvent<Image>>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<ManualTextureViews>();
+        world
+    }
+
+    fn run_camera_system(world: &mut World) -> Result<(), BevyError> {
+        world.run_system_cached(camera_system).unwrap()
+    }
+
+    #[test]
+    fn camera_system_recomputes_when_render_target_changes() {
+        let mut world = camera_test_world();
+        let window = world.spawn(Window::default()).id();
+
+        let cam = world
+            .spawn((
+                Camera::default(),
+                Projection::default(),
+                RenderTarget::None {
+                    size: UVec2::splat(100),
+                },
+            ))
+            .id();
+
+        run_camera_system(&mut world).unwrap();
+
+        *world.get_mut::<RenderTarget>(cam).unwrap() =
+            RenderTarget::Window(WindowRef::Entity(window));
+        run_camera_system(&mut world).unwrap();
+
+        assert_eq!(
+            world.get::<Camera>(cam).unwrap().physical_target_size(),
+            Some(UVec2::new(1280, 720)),
+        );
     }
 }
