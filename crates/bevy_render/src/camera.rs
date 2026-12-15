@@ -434,6 +434,7 @@ pub fn camera_system(
             // If the size of the window is lower, the viewport will match that lower value.
             if let Some(viewport) = &mut camera.viewport {
                 viewport.clamp_to_size(new_computed_target_info.physical_size);
+                viewport_size = Some(viewport.physical_size);
             }
             camera.computed.target_info = Some(new_computed_target_info);
             if let Some(size) = camera.logical_viewport_size()
@@ -1328,7 +1329,7 @@ mod tests {
     use super::*;
     use bevy_app::Main;
     use bevy_camera::{CameraProjection, OrthographicProjection, PerspectiveProjection};
-    use bevy_ecs::{system::RunSystemOnce, world::World};
+    use bevy_ecs::{message::Messages, system::RunSystemOnce, world::World};
     use bevy_math::{Rect, Vec4};
     use bevy_window::WindowRef;
 
@@ -1643,5 +1644,53 @@ mod tests {
                 "depth {z}: orthographic {actual}, perspective {expected}"
             );
         }
+    }
+
+    fn camera_test_world() -> World {
+        let mut world = World::new();
+        world.init_resource::<Messages<WindowResized>>();
+        world.init_resource::<Messages<WindowCreated>>();
+        world.init_resource::<Messages<WindowScaleFactorChanged>>();
+        world.init_resource::<Messages<AssetEvent<Image>>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<ManualTextureViews>();
+        world
+    }
+
+    fn run_camera_system(world: &mut World) -> Result<(), BevyError> {
+        world.run_system_cached(camera_system).unwrap()
+    }
+
+    #[test]
+    fn camera_system_updates_projection_after_clamped_viewport_restored() {
+        let mut world = camera_test_world();
+        world.spawn((Window::default(), PrimaryWindow));
+
+        let viewport = |x| Viewport {
+            physical_position: UVec2::new(x, 0),
+            physical_size: UVec2::new(800, 400),
+            ..Default::default()
+        };
+
+        let cam = world
+            .spawn((
+                Camera {
+                    viewport: Some(viewport(880)),
+                    ..Default::default()
+                },
+                Projection::default(),
+            ))
+            .id();
+
+        // First run clamps 800x400 at x=880 against 1280x720 to 400x400 (aspect 1.0).
+        run_camera_system(&mut world).unwrap();
+        // Restoring to x=0 fits 800x400 unclamped and must update projection to aspect 2.0.
+        world.get_mut::<Camera>(cam).unwrap().viewport = Some(viewport(0));
+        run_camera_system(&mut world).unwrap();
+
+        let Projection::Perspective(p) = world.get::<Projection>(cam).unwrap() else {
+            unreachable!();
+        };
+        assert_eq!(p.aspect_ratio, 2.0);
     }
 }
