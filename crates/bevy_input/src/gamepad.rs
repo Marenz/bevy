@@ -1298,7 +1298,8 @@ impl AxisSettings {
         old_raw_value: Option<f32>,
     ) -> Option<FilteredAxisPosition> {
         let clamped_unscaled = self.clamp(new_raw_value);
-        match self.should_register_change(clamped_unscaled, old_raw_value) {
+        let old_clamped = old_raw_value.map(|old| self.clamp(old));
+        match self.should_register_change(clamped_unscaled, old_clamped) {
             true => Some(FilteredAxisPosition {
                 scaled: self.get_axis_position_from_value(clamped_unscaled),
                 raw: new_raw_value,
@@ -1473,7 +1474,8 @@ impl ButtonAxisSettings {
         old_raw_value: Option<f32>,
     ) -> Option<FilteredButtonAxisPosition> {
         let clamped_unscaled = self.clamp(new_raw_value);
-        match self.should_register_change(clamped_unscaled, old_raw_value) {
+        let old_clamped = old_raw_value.map(|old| self.clamp(old));
+        match self.should_register_change(clamped_unscaled, old_clamped) {
             true => Some(FilteredButtonAxisPosition {
                 scaled: self.get_axis_position_from_value(clamped_unscaled),
                 raw: new_raw_value,
@@ -2979,5 +2981,111 @@ mod tests {
                 .len(),
             4
         );
+    }
+
+    #[test]
+    fn gamepad_axis_repeated_clamped_values_filtered() {
+        let mut ctx = TestContext::new();
+        let entity = ctx.send_gamepad_connection_event(None);
+        let settings = GamepadSettings::default().default_axis_settings;
+
+        let in_deadzone = settings.deadzone_upperbound - 0.01;
+        let in_livezone = settings.livezone_upperbound + 0.01;
+
+        ctx.send_raw_gamepad_event_batch([
+            RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+                entity,
+                GamepadAxis::LeftStickX,
+                0.5,
+            )),
+            // Entering deadzone emits 0.0 once.
+            RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+                entity,
+                GamepadAxis::LeftStickX,
+                in_deadzone,
+            )),
+            // Repeating the same deadzone sample must be filtered.
+            RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+                entity,
+                GamepadAxis::LeftStickX,
+                in_deadzone,
+            )),
+            // Entering livezone emits 1.0 once.
+            RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+                entity,
+                GamepadAxis::LeftStickX,
+                in_livezone,
+            )),
+            // Repeating the same livezone sample must be filtered.
+            RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+                entity,
+                GamepadAxis::LeftStickX,
+                in_livezone,
+            )),
+        ]);
+        ctx.update();
+
+        let events = ctx
+            .app
+            .world()
+            .resource::<Messages<GamepadAxisChangedEvent>>();
+        let values: alloc::vec::Vec<f32> =
+            events.get_cursor().read(events).map(|e| e.value).collect();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[1], 0.0);
+        assert_eq!(values[2], 1.0);
+    }
+
+    #[test]
+    fn gamepad_button_axis_repeated_clamped_values_filtered() {
+        let mut ctx = TestContext::new();
+        let entity = ctx.send_gamepad_connection_event(None);
+        let settings = GamepadSettings::default().default_button_axis_settings;
+
+        let in_low = settings.low - 0.01;
+        let in_high = settings.high + 0.01;
+
+        ctx.send_raw_gamepad_event_batch([
+            RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+                entity,
+                GamepadButton::RightTrigger2,
+                0.5,
+            )),
+            // Entering clamped-low zone emits 0.0 once.
+            RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+                entity,
+                GamepadButton::RightTrigger2,
+                in_low,
+            )),
+            // Repeating the same clamped-low sample must be filtered.
+            RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+                entity,
+                GamepadButton::RightTrigger2,
+                in_low,
+            )),
+            // Entering clamped-high zone emits 1.0 once.
+            RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+                entity,
+                GamepadButton::RightTrigger2,
+                in_high,
+            )),
+            // Repeating the same clamped-high sample must be filtered.
+            RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+                entity,
+                GamepadButton::RightTrigger2,
+                in_high,
+            )),
+        ]);
+        ctx.update();
+
+        let events = ctx
+            .app
+            .world()
+            .resource::<Messages<GamepadButtonChangedEvent>>();
+        let values: alloc::vec::Vec<f32> =
+            events.get_cursor().read(events).map(|e| e.value).collect();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[1], 0.0);
+        assert_eq!(values[2], 1.0);
     }
 }
