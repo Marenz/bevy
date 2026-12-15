@@ -1322,6 +1322,12 @@ pub fn pointer_events(
             }
         }
     }
+
+    // Prune button state entries for despawned pointers no longer present in `PointerMap`
+    // or `HoverMap`, preventing unbounded growth from ephemeral touch pointer IDs.
+    pointer_state.pointer_buttons.retain(|(pointer_id, _), _| {
+        pointer_map.get_entity(*pointer_id).is_some() || hover_map.contains_key(pointer_id)
+    });
 }
 
 #[cfg(test)]
@@ -1603,6 +1609,12 @@ mod tests {
         update_hover_map_with_hovered_entities(&mut app, camera, &[hovered]);
         assert!(app.world_mut().run_system_cached(pointer_events).is_ok());
         assert_eq!(app.world().resource::<Messages<PointerEnter>>().len(), 1);
+        assert!(app
+            .world()
+            .resource::<PointerState>()
+            .pointer_buttons
+            .keys()
+            .any(|(id, _)| *id == POINTER_ID));
 
         // The mouse pointer is despawned. `generate_hovermap` then drops it from the hover map.
         let pointer = app
@@ -1621,5 +1633,11 @@ mod tests {
         assert_eq!(counts.out, 1);
         assert_eq!(counts.leave, 1);
         assert_eq!(app.world().resource::<Messages<PointerLeave>>().len(), 1);
+        assert!(!app
+            .world()
+            .resource::<PointerState>()
+            .pointer_buttons
+            .keys()
+            .any(|(id, _)| *id == POINTER_ID));
     }
 }
