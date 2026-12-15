@@ -397,6 +397,12 @@ pub fn camera_system(
             .viewport
             .as_ref()
             .map(|viewport| viewport.physical_size);
+        let mut viewport_position = camera
+            .viewport
+            .as_ref()
+            .map(|viewport| viewport.physical_position);
+        let viewport_changed = camera.computed.old_viewport_size != viewport_size
+            || camera.computed.old_viewport_position != viewport_position;
 
         if let Some(normalized_target) = render_target.normalize(primary_window)
             && (normalized_target.is_changed(&changed_window_ids, &changed_image_handles)
@@ -414,7 +420,10 @@ pub fn camera_system(
             // This can happen when the window is moved between monitors with different DPIs.
             // Without this, the viewport will take a smaller portion of the window moved to
             // a higher DPI monitor.
-            if normalized_target.is_changed(&scale_factor_changed_window_ids, &HashSet::default())
+            // Skip auto-scaling when user code already updated the viewport geometry this frame.
+            if !viewport_changed
+                && normalized_target
+                    .is_changed(&scale_factor_changed_window_ids, &HashSet::default())
                 && let Some(old_scale_factor) = camera
                     .computed
                     .target_info
@@ -426,6 +435,7 @@ pub fn camera_system(
                     let resize = |vec: UVec2| (vec.as_vec2() * resize_factor).as_uvec2();
                     viewport.physical_position = resize(viewport.physical_position);
                     viewport.physical_size = resize(viewport.physical_size);
+                    viewport_position = Some(viewport.physical_position);
                     viewport_size = Some(viewport.physical_size);
                 }
             }
@@ -434,6 +444,7 @@ pub fn camera_system(
             // If the size of the window is lower, the viewport will match that lower value.
             if let Some(viewport) = &mut camera.viewport {
                 viewport.clamp_to_size(new_computed_target_info.physical_size);
+                viewport_position = Some(viewport.physical_position);
             }
             camera.computed.target_info = Some(new_computed_target_info);
             if let Some(size) = camera.logical_viewport_size()
@@ -450,6 +461,10 @@ pub fn camera_system(
 
         if camera.computed.old_viewport_size != viewport_size {
             camera.computed.old_viewport_size = viewport_size;
+        }
+
+        if camera.computed.old_viewport_position != viewport_position {
+            camera.computed.old_viewport_position = viewport_position;
         }
 
         if camera.computed.old_sub_camera_view != camera.sub_camera_view {
@@ -1328,7 +1343,7 @@ mod tests {
     use super::*;
     use bevy_app::Main;
     use bevy_camera::{CameraProjection, OrthographicProjection, PerspectiveProjection};
-    use bevy_ecs::{system::RunSystemOnce, world::World};
+    use bevy_ecs::{message::Messages, system::RunSystemOnce, world::World};
     use bevy_math::{Rect, Vec4};
     use bevy_window::WindowRef;
 
@@ -1643,5 +1658,204 @@ mod tests {
                 "depth {z}: orthographic {actual}, perspective {expected}"
             );
         }
+    }
+
+    fn run_camera_system(world: &mut World) -> Result<(), BevyError> {
+        world.run_system_cached(camera_system).unwrap()
+    }
+
+    #[test]
+    fn camera_system_does_not_double_scale_user_updated_viewport_on_dpi_change() {
+        let mut world = World::new();
+        world.init_resource::<Messages<WindowResized>>();
+        world.init_resource::<Messages<WindowCreated>>();
+        world.init_resource::<Messages<WindowScaleFactorChanged>>();
+        world.init_resource::<Messages<AssetEvent<Image>>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<ManualTextureViews>();
+
+        let mut res = bevy_window::WindowResolution::new(1280, 720);
+        res.set_scale_factor(1.0);
+        let window = world
+            .spawn((
+                Window {
+                    resolution: res,
+                    ..Default::default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        world
+            .resource_mut::<Messages<WindowCreated>>()
+            .write(WindowCreated { window });
+
+        let left_cam = world
+            .spawn((
+                Camera {
+                    viewport: Some(Viewport {
+                        physical_position: UVec2::new(0, 0),
+                        physical_size: UVec2::new(640, 720),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                RenderTarget::default(),
+                Projection::Perspective(PerspectiveProjection::default()),
+            ))
+            .id();
+        let right_cam = world
+            .spawn((
+                Camera {
+                    viewport: Some(Viewport {
+                        physical_position: UVec2::new(640, 0),
+                        physical_size: UVec2::new(640, 720),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                RenderTarget::default(),
+                Projection::Perspective(PerspectiveProjection::default()),
+            ))
+            .id();
+        let minimap_cam = world
+            .spawn((
+                Camera {
+                    viewport: Some(Viewport {
+                        physical_position: UVec2::new(1080, 0),
+                        physical_size: UVec2::new(200, 200),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                RenderTarget::default(),
+                Projection::Perspective(PerspectiveProjection::default()),
+            ))
+            .id();
+
+        // Frame 1: initialize at 1x DPI (1280x720).
+        run_camera_system(&mut world).unwrap();
+        world.resource_mut::<Messages<WindowCreated>>().update();
+
+        // Frame 2: DPI changes 1x -> 2x (2560x1440), and user code already updates
+        // split-screen and minimap physical viewports before `camera_system` runs.
+        {
+            let mut win = world.get_mut::<Window>(window).unwrap();
+            win.resolution.set_physical_resolution(2560, 1440);
+            win.resolution.set_scale_factor(2.0);
+        }
+        world
+            .resource_mut::<Messages<WindowScaleFactorChanged>>()
+            .write(WindowScaleFactorChanged {
+                window,
+                scale_factor: 2.0,
+            });
+
+        world.get_mut::<Camera>(left_cam).unwrap().viewport = Some(Viewport {
+            physical_position: UVec2::new(0, 0),
+            physical_size: UVec2::new(1280, 1440),
+            ..Default::default()
+        });
+        world.get_mut::<Camera>(right_cam).unwrap().viewport = Some(Viewport {
+            physical_position: UVec2::new(1280, 0),
+            physical_size: UVec2::new(1280, 1440),
+            ..Default::default()
+        });
+        // Position-only update (fixed physical size minimap anchored to right edge).
+        world.get_mut::<Camera>(minimap_cam).unwrap().viewport = Some(Viewport {
+            physical_position: UVec2::new(2360, 0),
+            physical_size: UVec2::new(200, 200),
+            ..Default::default()
+        });
+
+        run_camera_system(&mut world).unwrap();
+
+        let left_vp = world
+            .get::<Camera>(left_cam)
+            .unwrap()
+            .viewport
+            .as_ref()
+            .unwrap();
+        let right_vp = world
+            .get::<Camera>(right_cam)
+            .unwrap()
+            .viewport
+            .as_ref()
+            .unwrap();
+        let minimap_vp = world
+            .get::<Camera>(minimap_cam)
+            .unwrap()
+            .viewport
+            .as_ref()
+            .unwrap();
+
+        assert_eq!(left_vp.physical_position, UVec2::new(0, 0));
+        assert_eq!(left_vp.physical_size, UVec2::new(1280, 1440));
+        assert_eq!(right_vp.physical_position, UVec2::new(1280, 0));
+        assert_eq!(right_vp.physical_size, UVec2::new(1280, 1440));
+        assert_eq!(minimap_vp.physical_position, UVec2::new(2360, 0));
+        assert_eq!(minimap_vp.physical_size, UVec2::new(200, 200));
+    }
+
+    #[test]
+    fn camera_system_auto_scales_unchanged_viewport_on_dpi_change() {
+        let mut world = World::new();
+        world.init_resource::<Messages<WindowResized>>();
+        world.init_resource::<Messages<WindowCreated>>();
+        world.init_resource::<Messages<WindowScaleFactorChanged>>();
+        world.init_resource::<Messages<AssetEvent<Image>>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<ManualTextureViews>();
+
+        let mut res = bevy_window::WindowResolution::new(1280, 720);
+        res.set_scale_factor(1.0);
+        let window = world
+            .spawn((
+                Window {
+                    resolution: res,
+                    ..Default::default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        world
+            .resource_mut::<Messages<WindowCreated>>()
+            .write(WindowCreated { window });
+
+        let cam = world
+            .spawn((
+                Camera {
+                    viewport: Some(Viewport {
+                        physical_position: UVec2::new(100, 50),
+                        physical_size: UVec2::new(400, 300),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                RenderTarget::default(),
+                Projection::Perspective(PerspectiveProjection::default()),
+            ))
+            .id();
+
+        run_camera_system(&mut world).unwrap();
+        world.resource_mut::<Messages<WindowCreated>>().update();
+
+        // DPI changes 1x -> 2x without user code touching `camera.viewport`.
+        {
+            let mut win = world.get_mut::<Window>(window).unwrap();
+            win.resolution.set_physical_resolution(2560, 1440);
+            win.resolution.set_scale_factor(2.0);
+        }
+        world
+            .resource_mut::<Messages<WindowScaleFactorChanged>>()
+            .write(WindowScaleFactorChanged {
+                window,
+                scale_factor: 2.0,
+            });
+
+        run_camera_system(&mut world).unwrap();
+
+        let vp = world.get::<Camera>(cam).unwrap().viewport.as_ref().unwrap();
+        assert_eq!(vp.physical_position, UVec2::new(200, 100));
+        assert_eq!(vp.physical_size, UVec2::new(800, 600));
     }
 }

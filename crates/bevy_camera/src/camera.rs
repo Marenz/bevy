@@ -224,6 +224,8 @@ pub struct ComputedCameraValues {
     pub target_info: Option<RenderTargetInfo>,
     // size of the `Viewport`
     pub old_viewport_size: Option<UVec2>,
+    // position of the `Viewport`
+    pub old_viewport_position: Option<UVec2>,
     pub old_sub_camera_view: Option<SubCameraView>,
 }
 
