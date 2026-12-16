@@ -392,6 +392,8 @@ pub fn camera_system(
         })
         .collect();
 
+    let mut first_error: Option<BevyError> = None;
+
     for (mut camera, render_target, mut camera_projection) in &mut cameras {
         let mut viewport_size = camera
             .viewport
@@ -405,11 +407,17 @@ pub fn camera_system(
                 || camera.computed.old_viewport_size != viewport_size
                 || camera.computed.old_sub_camera_view != camera.sub_camera_view)
         {
-            let new_computed_target_info = normalized_target.get_render_target_info(
+            let new_computed_target_info = match normalized_target.get_render_target_info(
                 windows,
                 &images,
                 &manual_texture_views,
-            )?;
+            ) {
+                Ok(info) => info,
+                Err(err) => {
+                    first_error.get_or_insert_with(|| err.into());
+                    continue;
+                }
+            };
             // Check for the scale factor changing, and resize the viewport if needed.
             // This can happen when the window is moved between monitors with different DPIs.
             // Without this, the viewport will take a smaller portion of the window moved to
@@ -456,6 +464,11 @@ pub fn camera_system(
             camera.computed.old_sub_camera_view = camera.sub_camera_view;
         }
     }
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
     Ok(())
 }
 
@@ -1328,7 +1341,7 @@ mod tests {
     use super::*;
     use bevy_app::Main;
     use bevy_camera::{CameraProjection, OrthographicProjection, PerspectiveProjection};
-    use bevy_ecs::{system::RunSystemOnce, world::World};
+    use bevy_ecs::{message::Messages, system::RunSystemOnce, world::World};
     use bevy_math::{Rect, Vec4};
     use bevy_window::WindowRef;
 
@@ -1641,6 +1654,57 @@ mod tests {
             assert!(
                 actual.abs_diff_eq(expected, 1e-3),
                 "depth {z}: orthographic {actual}, perspective {expected}"
+            );
+        }
+    }
+
+    fn camera_test_world() -> World {
+        let mut world = World::new();
+        world.init_resource::<Messages<WindowResized>>();
+        world.init_resource::<Messages<WindowCreated>>();
+        world.init_resource::<Messages<WindowScaleFactorChanged>>();
+        world.init_resource::<Messages<AssetEvent<Image>>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<ManualTextureViews>();
+        world
+    }
+
+    fn run_camera_system(world: &mut World) -> Result<(), BevyError> {
+        world.run_system_cached(camera_system).unwrap()
+    }
+
+    #[test]
+    fn camera_system_updates_other_cameras_when_one_target_is_missing() {
+        let bad = RenderTarget::TextureView(ManualTextureViewHandle(999));
+        let good = RenderTarget::None {
+            size: UVec2::new(800, 600),
+        };
+
+        // Test both spawn orders so the regression fails regardless of query iteration order.
+        for bad_first in [true, false] {
+            let mut world = camera_test_world();
+            let targets = if bad_first {
+                [bad.clone(), good.clone()]
+            } else {
+                [good.clone(), bad.clone()]
+            };
+            let cams = [
+                world
+                    .spawn((Camera::default(), Projection::default(), targets[0].clone()))
+                    .id(),
+                world
+                    .spawn((Camera::default(), Projection::default(), targets[1].clone()))
+                    .id(),
+            ];
+            let valid_cam = if bad_first { cams[1] } else { cams[0] };
+
+            assert!(run_camera_system(&mut world).is_err());
+            assert_eq!(
+                world
+                    .get::<Camera>(valid_cam)
+                    .unwrap()
+                    .physical_target_size(),
+                Some(UVec2::new(800, 600)),
             );
         }
     }
