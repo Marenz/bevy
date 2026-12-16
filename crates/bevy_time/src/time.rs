@@ -415,9 +415,13 @@ impl<T: Default> Default for Time<T> {
 }
 
 fn duration_rem(dividend: Duration, divisor: Duration) -> Duration {
-    // `Duration` does not have a built-in modulo operation
-    let quotient = (dividend.as_nanos() / divisor.as_nanos()) as u32;
-    dividend - (quotient * divisor)
+    // `Duration` does not have a built-in modulo operation.
+    // Compute the remainder in `u128` nanoseconds to avoid overflowing when
+    // `dividend / divisor > u32::MAX` or when the remainder exceeds `u64::MAX` ns.
+    let rem_nanos = dividend.as_nanos() % divisor.as_nanos();
+    let secs = (rem_nanos / 1_000_000_000) as u64;
+    let nanos = (rem_nanos % 1_000_000_000) as u32;
+    Duration::new(secs, nanos)
 }
 
 #[cfg(test)]
@@ -569,5 +573,13 @@ mod test {
         assert_eq!(time.elapsed_wrapped(), Duration::from_secs(0));
         assert_eq!(time.elapsed_secs_wrapped(), 0.0);
         assert_eq!(time.elapsed_secs_wrapped_f64(), 0.0);
+    }
+
+    #[test]
+    fn test_wrapping_exceeds_u32_periods() {
+        let mut time: Time = Time::default();
+        time.set_wrap_period(Duration::from_nanos(10));
+        time.advance_by(Duration::from_nanos((10u64 << 32) + 7));
+        assert_eq!(time.elapsed_wrapped(), Duration::from_nanos(7));
     }
 }
